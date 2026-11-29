@@ -1,0 +1,96 @@
+{
+  "dataset": "Five-sensor simulator labels, split by complete seeded episodes",
+  "training_seeds": [
+    700,
+    739
+  ],
+  "threshold_selection_seeds": [
+    800,
+    819
+  ],
+  "test_seeds": [
+    900,
+    919
+  ],
+  "operating_point": "99th percentile of normal validation scores, fixed before test",
+  "thresholds": {
+    "SIM-MOTOR-001": 12.06156003928596,
+    "SIM-MOTOR-002": 12.06156003928597,
+    "SIM-MOTOR-003": 12.061560039285965
+  },
+  "results": {
+    "learned": {
+      "metrics": {
+        "accuracy": 0.9375,
+        "precision": 0.9527363184079602,
+        "recall": 0.8980070339976554,
+        "f1_score": 0.9245624622812312,
+        "false_positive_rate": 0.03312990409764603
+      },
+      "confusion_matrix": {
+        "true_positives": 2298,
+        "false_positives": 114,
+        "false_negatives": 261,
+        "true_negatives": 3327
+      },
+      "test_records": 6000,
+      "test_failures": 2559,
+      "episodes_detected": 528,
+      "episodes_missed": 0,
+      "detection_delay_seconds_median": 0.0,
+      "false_alarm_episodes": 93,
+      "observed_hours": 3.3,
+      "false_alarm_episodes_per_8_hours": 225.45454545454547
+    },
+    "engineering": {
+      "metrics": {
+        "accuracy": 0.8233333333333334,
+        "precision": 0.8550450023685457,
+        "recall": 0.7053536537710043,
+        "f1_score": 0.7730192719486081,
+        "false_positive_rate": 0.08892763731473409
+      },
+      "confusion_matrix": {
+        "true_positives": 1805,
+        "false_positives": 306,
+        "false_negatives": 754,
+        "true_negatives": 3135
+      },
+      "test_records": 6000,
+      "test_failures": 2559,
+      "episodes_detected": 528,
+      "episodes_missed": 0,
+      "detection_delay_seconds_median": 0.0,
+      "false_alarm_episodes": 150,
+      "observed_hours": 3.3,
+      "false_alarm_episodes_per_8_hours": 363.6363636363636
+    },
+    "combined": {
+      "metrics": {
+        "accuracy": 0.891,
+        "precision": 0.8492849284928493,
+        "recall": 0.9050410316529894,
+        "f1_score": 0.8762769580022701,
+        "false_positive_rate": 0.11944202266782912
+      },
+      "confusion_matrix": {
+        "true_positives": 2316,
+        "false_positives": 411,
+        "false_negatives": 243,
+        "true_negatives": 3030
+      },
+      "test_records": 6000,
+      "test_failures": 2559,
+      "episodes_detected": 528,
+      "episodes_missed": 0,
+      "detection_delay_seconds_median": 0.0,
+      "false_alarm_episodes": 231,
+      "observed_hours": 3.3,
+      "false_alarm_episodes_per_8_hours": 560.0
+    }
+  },
+  "limitations": [
+    "Simulator-generated fault labels; no externally measured five-channel holdout.",
+    "No scores for unknown asset profiles. Calibration requires representative healthy data."
+  ]
+}

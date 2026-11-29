@@ -1,11 +1,13 @@
 from contextlib import closing
 import sqlite3
+import time
 import json
 import secrets
 import os
 from datetime import datetime, timezone
 from importlib.resources import files
-from flask import Flask, render_template_string, request, redirect, url_for, session, abort, jsonify, send_file, flash
+from flask import Flask, render_template_string, request, redirect, url_for, session, abort, jsonify, send_file, flash, Response
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 from dashboard.accounts import (authenticate_form, bootstrap, init_accounts, reserve_login,
                                 valid_credentials)
@@ -13,9 +15,12 @@ from dashboard.maintenance import apply_action, migrate as migrate_maintenance
 from messaging.asset_registry import ASSETS
 from dashboard.monitoring import model_evaluations, monitoring_snapshot
 from detection.train_ai4i_improved import operating_features
-from messaging.consumer import DB_PATH, create_database, load_ai4i_model, score_ai4i
+from messaging.consumer import DB_PATH, create_database, load_ai4i_model, score_ai4i, process_sensor_message
 
 app = Flask(__name__)
+if os.getenv("IOT_TRUST_PROXY") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
+
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.getenv("DASHBOARD_TLS_CERT")) or os.getenv("DASHBOARD_SECURE_COOKIE") == "1",
@@ -65,7 +70,6 @@ HTML = """
     <title>Industrial Predictive Maintenance</title>
 
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    {% if page not in ("prediction", "maintenance") %}<meta http-equiv="refresh" content="5">{% endif %}
 
     {% if page == "sensors" %}
     <script src="{{ url_for('plotly_asset') }}"></script>
@@ -856,7 +860,17 @@ HTML = """
                             {{ "Inspect equipment" if machine.forecast.warning else "Monitor" }} &middot;
                             {{ "%.1f"|format(machine.forecast.score * 100) }}% model score over
                             {{ machine.forecast.horizon_seconds }} s
-                            {% else %}Forecast unavailable{% endif %}</td>
+                            {% else %}Forecast unavailable{% endif %}
+                            {% for trend in machine.threshold_projections[:3] %}
+                            <div class="small-text">{{ sensor_labels[trend.sensor] }} {{ trend.level }} {{ trend.limit }}
+                                {{ machine.units.get(trend.sensor, '') }} in {{ "%.2f"|format(trend.eta_seconds / 60) }} min.
+                                Local fit range {{ "%.2f"|format(trend.local_range_seconds[0] / 60) }} to
+                                {{ "%.2f"|format(trend.local_range_seconds[1] / 60) }} min.
+                                Trend {{ "%+.2f"|format(trend.slope_per_minute) }} {{ machine.units.get(trend.sensor, '') }}/min
+                                over {{ trend.observed_seconds }} s, fit R&sup2; {{ trend.fit_r2 }}.
+                            </div>
+                            {% else %}<div class="small-text">No supported threshold crossing. A stable recent trend is required.</div>
+                            {% endfor %}</td>
                     </tr>
                     {% endfor %}
                 </table>
@@ -1401,7 +1415,7 @@ HTML = """
 
             <h2>Model Performance</h2>
             {% for model_key, title in (("ai4i", "AI4I failure classification"), ("live", "Simulated equipment forecast"),
-                   ("simulator", "Simulator anomaly detection"), ("skab", "SKAB recorded anomaly detection")) %}
+                   ("simulator", "Simulator anomaly rules"), ("skab", "SKAB recorded anomaly detection"), ("learned", "Learned simulator anomaly detection")) %}
                 {% set report = evaluations[model_key] %}
                 <h3>{{ title }}</h3>
                 <p class="section-description">{{ report.model_type }} &middot; {{ report.dataset }} &middot;
@@ -1443,7 +1457,7 @@ HTML = """
                     {% endfor %}
                 </table>
             </div>
-            <p class="section-description">AI4I uses synthetic concurrent failure labels. The live model forecasts simulated breakdowns over six samples. SKAB describes recorded test-rig experiments.</p>
+            <p class="section-description">AI4I uses synthetic concurrent failure labels. The six-sample forecast and learned five-sensor anomaly results use simulator-generated labels. SKAB describes a recorded test rig and uses a separate analysis.</p>
 
         {% elif page == "ai4i_replay" %}
 
@@ -1874,18 +1888,22 @@ HTML = """
             Automated Monitoring | Anomaly Detection | Maintenance Recommendations
         </div>
 
+        {% if page == "sensors" %}
+        <script type="application/json" id="sensor-chart-data">{{ {"timestamps": timestamps, "data": sensor_data, "units": units}|tojson }}</script>
+        {% endif %}
     </main>
 
 
     <!-- PLOTLY CHARTS -->
 
-    {% if page == "sensors" and timestamps %}
+    {% if page == "sensors" %}
 
     <script>
-
-        const timestamps = {{ timestamps | tojson }};
-        const sensorData = {{ sensor_data | tojson }};
-        const units = {{ units | tojson }};
+        window.renderSensorCharts = () => {
+        const source = document.getElementById("sensor-chart-data");
+        if (!source) return;
+        const {timestamps, data: sensorData, units} = JSON.parse(source.textContent);
+        if (!timestamps.length) return;
 
         const titles = {
             temperature: "Temperature",
@@ -1951,8 +1969,11 @@ HTML = """
                 showlegend: false
             };
 
-            Plotly.newPlot(
-                sensor,
+            const target = document.getElementById(sensor);
+            if (!target) continue;
+            layout.uirevision = {{ (latest_asset or '')|tojson }};
+            Plotly.react(
+                target,
                 [trace],
                 layout,
                 {
@@ -1961,9 +1982,13 @@ HTML = """
                 }
             );
         }
-
+        };
+        window.renderSensorCharts();
     </script>
 
+    {% endif %}
+    {% if page != "prediction" %}
+    <script src="{{ url_for('static', filename='live.js') }}" defer></script>
     {% endif %}
 
 </body>
@@ -2013,7 +2038,7 @@ def maintenance_csrf_token():
 # Dashboard authentication
 @app.before_request
 def require_dashboard_login():
-    if request.endpoint in ("dashboard_login", "dashboard_register", "health"):
+    if request.endpoint in ("dashboard_login", "dashboard_register", "health", "ingest_sensor"):
         return None
     if not session.get("operator"):
         if request.path.startswith("/api/"):
@@ -2522,6 +2547,75 @@ def health():
     return jsonify(status="ready")
 
 
+@app.post("/api/ingest")
+def ingest_sensor():
+    token = os.getenv("IOT_INGEST_TOKEN", "")
+    if len(token) < 24:
+        abort(404)
+    local = request.remote_addr in ("127.0.0.1", "::1")
+    if not (request.is_secure or (local and os.getenv("IOT_INGEST_ALLOW_HTTP") == "1")):
+        return jsonify(error="HTTPS required"), 403
+    supplied = request.headers.get("Authorization", "")
+    if not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+        return jsonify(error="Invalid ingest credentials"), 401
+    length = request.content_length
+    if length is None:
+        return jsonify(error="Content-Length required"), 411
+    if length > 16 * 1024:
+        return jsonify(error="Request is too large"), 413
+    if not request.is_json:
+        return jsonify(error="JSON required"), 415
+    try:
+        payload = json.loads(request.stream.read(length))
+        status = process_sensor_message(payload, accept_unlabeled=True)
+    except (ValueError, TypeError, KeyError):
+        return jsonify(error="Invalid sensor message"), 400
+    except sqlite3.Error:
+        return jsonify(error="Storage temporarily unavailable"), 503
+    return jsonify(status=status), 200 if status == "duplicate" else 201
+
+
+@app.get("/api/notification-deliveries")
+def notification_deliveries():
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        rows = conn.execute("""
+            SELECT alert_id, channel, status, attempts, detail, updated_at
+            FROM alert_deliveries ORDER BY id DESC LIMIT 100
+        """).fetchall()
+    fields = ("alert_id", "channel", "status", "attempts", "detail", "updated_at")
+    return jsonify([dict(zip(fields, row)) for row in rows])
+
+
+@app.get("/api/events")
+def events():
+    last = request.headers.get("Last-Event-ID")
+    database = DB_PATH
+
+    def frames():
+        previous = last
+        yield "retry: 2000\n\n"
+        deadline = time.monotonic() + 50
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(database, timeout=3)) as conn:
+                counters = conn.execute("""
+                    SELECT (SELECT MAX(id) FROM sensor_readings),
+                           (SELECT MAX(id) FROM alerts),
+                           (SELECT MAX(id) FROM predictions),
+                           (SELECT MAX(id) FROM maintenance_audit),
+                           (SELECT MAX(updated_at) FROM alert_deliveries)
+                """).fetchone()
+            event_id = "|".join(str(k or 0) for k in (*counters, int(time.time() // 20)))
+            if event_id != previous:
+                yield f"id: {event_id}\nevent: changed\ndata: {{}}\n\n"
+                previous = event_id
+            else:
+                yield ": heartbeat\n\n"
+            time.sleep(1.5)
+
+    return Response(frames(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/assets")
 def asset_registry_api():
     return jsonify(ASSETS)
@@ -2741,7 +2835,7 @@ def dashboard():
             except (ValueError, TypeError, AttributeError):
                 return {}
 
-        cursor.execute("SELECT asset_id, source, run_id, units_json, synthetic_fields_json FROM sensor_readings WHERE 1=1" + asset_condition + " ORDER BY id DESC LIMIT 1", asset_parameters)
+        cursor.execute("SELECT asset_id, source, run_id, units_json, synthetic_fields_json FROM sensor_readings WHERE 1=1" + asset_condition + " ORDER BY timestamp DESC, id DESC LIMIT 1", asset_parameters)
         context = cursor.fetchone()
         latest_asset, latest_source, latest_sensor_run, raw_units, raw_synthetic = context or (None, None, None, None, None)
         display_units = {sensor: parse_units(raw_units).get(sensor) or UNITS[sensor] for sensor in SENSORS}
@@ -2755,7 +2849,7 @@ def dashboard():
                    humidity, pressure, current
             FROM sensor_readings
             WHERE asset_id IS ? AND source IS ? AND run_id IS ? AND units_json IS ?
-            ORDER BY id DESC
+            ORDER BY timestamp DESC, id DESC
             LIMIT 30
         """, (latest_asset, latest_source, latest_sensor_run, raw_units))
 

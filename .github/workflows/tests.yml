@@ -38,4 +38,5 @@ jobs:
             detection.test_detector \
             detection.test_live_system \
             detection.test_review_workflow \
+            detection.test_third_review \
             -v

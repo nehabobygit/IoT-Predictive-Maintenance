@@ -3,14 +3,13 @@ from contextlib import closing
 import json
 import math
 import os
-import queue
 import threading
-import urllib.error
-import urllib.request
 import sqlite3
 import sys
 import time
 from pathlib import Path
+from datetime import datetime, timezone
+from uuid import UUID
 
 import paho.mqtt.client as mqtt
 
@@ -18,6 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from messaging import alert_delivery
 from messaging.model_security import load_verified_ai4i_model
 
 try:
@@ -38,6 +38,8 @@ except ImportError:
 from detection.train_ai4i_rf import predict_forest
 from detection.train_ai4i_improved import FEATURES, LEGACY_FEATURES, operating_features, physical_features
 from detection.live_maintenance import forecast
+from detection.learned_anomaly import find_anomaly
+from detection.telemetry_trends import WINDOW as EXTENDED_WINDOW, drift_signals, threshold_forecasts
 from detection.detection_engine import (
     calculate_z_score,
     classify_severity,
@@ -72,64 +74,6 @@ SENSORS = [
 last_alert_time = {}
 ai4i_model = None
 READY = Path(os.getenv("MQTT_CONSUMER_READY_FILE", "/tmp/iot-consumer-ready")) if os.getenv("DOCKER_ENV") == "1" else None
-
-# Optional external HIGH-severity alerts. No webhook means no network calls.
-WEBHOOK_URL = os.environ.get("MAINTENANCE_WEBHOOK_URL", "").strip()
-WEBHOOK_TOKEN = os.environ.get("MAINTENANCE_WEBHOOK_TOKEN", "").strip()
-notification_queue = queue.Queue(maxsize=200)
-
-
-def notification_worker():
-    """Send notifications outside the MQTT callback to avoid blocking ingestion."""
-    while True:
-        payload = notification_queue.get()
-        try:
-            body = json.dumps({
-                "content": (
-                    f"🚨 HIGH-SEVERITY MAINTENANCE ALERT\n"
-                    f"Machine: {payload['asset_id']}\n"
-                    f"Sensor: {payload['sensor'].upper()}\n"
-                    f"Reading: {payload['reading']} {payload['unit']}\n"
-                    f"Severity: {payload['severity']}\n"
-                    f"Recommendation: {payload['recommendation']}"
-                    )
-}).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            if WEBHOOK_TOKEN:
-                headers["Authorization"] = f"Bearer {WEBHOOK_TOKEN}"
-            request = urllib.request.Request(
-                WEBHOOK_URL, data=body, headers=headers, method="POST"
-            )
-            with urllib.request.urlopen(request, timeout=5) as response:
-                if not 200 <= response.status < 300:
-                    raise RuntimeError(f"Webhook returned HTTP {response.status}")
-            print("Webhook notification delivered:", payload["event_id"])
-        except Exception as error:
-            print("Webhook notification failed:", error)
-        finally:
-            notification_queue.task_done()
-
-
-def notify_committed_high_alerts(event_id):
-    """Queue only committed HIGH alerts for this event; never block MQTT."""
-    if not WEBHOOK_URL:
-        return
-    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
-        rows = conn.execute("""
-            SELECT timestamp, asset_id, sensor, reading, unit,
-                   severity, recommendation, event_id, run_id, source
-            FROM alerts WHERE event_id = ? AND severity = 'HIGH'
-        """, (event_id,)).fetchall()
-    fields = (
-        "timestamp", "asset_id", "sensor", "reading", "unit",
-        "severity", "recommendation", "event_id", "run_id", "source"
-    )
-    for row in rows:
-        try:
-            notification_queue.put_nowait(dict(zip(fields, row)))
-        except queue.Full:
-            print("Webhook queue full; alert remains saved in SQLite:", event_id)
-
 
 AI4I_FEATURES = LEGACY_FEATURES
 
@@ -166,6 +110,14 @@ def create_database():
     with closing(sqlite3.connect(DB_PATH)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("BEGIN IMMEDIATE")
+        alert_delivery.init(conn)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS threshold_projections (
+                reading_id INTEGER PRIMARY KEY REFERENCES sensor_readings(id),
+                projections_json TEXT NOT NULL
+            )
+        """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS sensor_readings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -322,6 +274,8 @@ def create_database():
             idx_predictions_run_id_id
             ON predictions(run_id, id)
         """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sensor_asset_time ON sensor_readings(asset_id,timestamp DESC,id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sensor_stream_time ON sensor_readings(asset_id,source,run_id,timestamp DESC,id DESC)")
 
 
 def load_ai4i_model():
@@ -361,17 +315,17 @@ def load_ai4i_model():
 
 
 def get_sensor_history(cursor, current_id, metadata, units_json):
-    """Return a chronological window for the same asset and acquisition stream."""
+    """Get recent observations for this stream with no future data."""
     cursor.execute("""
-        SELECT temperature, vibration, humidity, pressure, current
+        SELECT timestamp, temperature, vibration, humidity, pressure, current
         FROM sensor_readings
         WHERE id < ? AND asset_id = ? AND source = ? AND run_id = ?
-          AND units_json = ? AND source_channels_json = ?
-        ORDER BY id DESC LIMIT ?
+          AND units_json = ? AND source_channels_json = ? AND timestamp <= ?
+        ORDER BY timestamp DESC, id DESC LIMIT ?
     """, (
-        current_id, metadata["asset_id"], metadata["source"], metadata["run_id"],
-        units_json, json.dumps(metadata["source_channels"], sort_keys=True, separators=(",", ":")),
-        WINDOW,
+        current_id, metadata["asset_id"], metadata["source"], metadata["run_id"], units_json,
+        json.dumps(metadata["source_channels"], sort_keys=True, separators=(",", ":")),
+        metadata["timestamp"], EXTENDED_WINDOW,
     ))
     return list(reversed(cursor.fetchall()))
 
@@ -445,6 +399,7 @@ def save_alert(
         metadata["units"].get(sensor, "%"), category, explanation,
     ))
 
+    alert_delivery.enqueue(cursor, cursor.lastrowid, severity)
     pending_alerts[alert_key] = current_time
 
     return True
@@ -453,7 +408,8 @@ def save_alert(
 def check_anomalies(conn, timestamp, readings, current_id, metadata, units_json):
     cursor = conn.cursor()
     pending_alerts = {}
-    rows = get_sensor_history(cursor, current_id, metadata, units_json)
+    samples = get_sensor_history(cursor, current_id, metadata, units_json)
+    rows = [row[1:] for row in samples[-WINDOW:]]
     history = {sensor: [row[index] for row in rows if row[index] is not None]
                for index, sensor in enumerate(SENSORS)}
     simulator = metadata["source"] == "simulated_sensor"
@@ -478,7 +434,22 @@ def check_anomalies(conn, timestamp, readings, current_id, metadata, units_json)
             severity = "HIGH" if severe else "MEDIUM" if len(findings) > 1 or finding.score >= 4 else "LOW"
             record(sensor, severity, finding.category, finding.explanation, z_score, reading)
 
-        result = forecast((rows + [tuple(readings[sensor] for sensor in SENSORS)])[-WINDOW:])
+        current = tuple(readings[sensor] for sensor in SENSORS)
+        for sensor, (baseline, recent) in drift_signals([row[1:] for row in samples] + [current]).items():
+            if sensor not in findings:
+                record(sensor, "MEDIUM", "gradual_shift",
+                       f"Three consecutive window medians shifted from {baseline:.3g} to {recent:.3g} "
+                       f"{metadata['units'][sensor]} without a single abrupt jump.",
+                       0.0, readings[sensor])
+                findings[sensor] = None
+        learned = find_anomaly(metadata["asset_id"], readings)
+        if learned and learned[0] not in findings:
+            sensor, reason = learned
+            record(sensor, "MEDIUM", "learned_anomaly", reason, 0.0, readings[sensor])
+        projections = threshold_forecasts(samples + [(timestamp, *current)])
+        cursor.execute("INSERT INTO threshold_projections VALUES (?, ?)",
+                       (current_id, json.dumps(projections, allow_nan=False)))
+        result = forecast((rows + [current])[-WINDOW:])
         if result is not None:
             score, threshold, seconds = result
             cursor.execute("INSERT INTO maintenance_forecasts VALUES (?, ?, ?, ?)",
@@ -500,8 +471,16 @@ def check_anomalies(conn, timestamp, readings, current_id, metadata, units_json)
     return pending_alerts
 
 
-def process_sensor_message(data):
+def process_sensor_message(data, *, accept_unlabeled=False):
     source = validate_metadata(data)
+
+    data = {
+        **data,
+        "event_id": str(UUID(data["event_id"])),
+        "run_id": str(UUID(data["run_id"])),
+        "timestamp": datetime.fromisoformat(data["timestamp"].replace("Z", "+00:00")).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"),
+    }
 
     if source not in SENSOR_UNITS:
         raise ValueError(
@@ -543,9 +522,8 @@ def process_sensor_message(data):
 
     actual_anomaly = data.get("actual_anomaly")
 
-    if (
-        type(actual_anomaly) is not int
-        or actual_anomaly not in (0, 1)
+    if not (accept_unlabeled and actual_anomaly is None) and (
+        type(actual_anomaly) is not int or actual_anomaly not in (0, 1)
     ):
         raise ValueError(
             "actual_anomaly must be integer 0 or 1."
@@ -623,22 +601,21 @@ def process_sensor_message(data):
         ))
 
         if cursor.rowcount == 0:
-            print(
-                "Duplicate sensor event ignored:",
-                data["event_id"],
-            )
-            return
+            print("Duplicate sensor event ignored:", data["event_id"])
+            return "duplicate"
 
         current_id = cursor.lastrowid
-
-        pending_alerts = check_anomalies(
-            conn,
-            data["timestamp"],
-            numeric_readings,
-            current_id,
-            metadata,
-            units_json,
-        )
+        late = cursor.execute("""
+            SELECT 1 FROM sensor_readings
+            WHERE asset_id=? AND source=? AND run_id=? AND source_channels_json=?
+              AND units_json=? AND timestamp>? LIMIT 1
+        """, (data["asset_id"], source, data["run_id"], source_channels_json,
+              units_json, data["timestamp"])).fetchone()
+        if late:
+            # Preserve the raw observation without re-alerting on old information.
+            return "stored_late"
+        pending_alerts = check_anomalies(conn, data["timestamp"], numeric_readings, current_id,
+                                         metadata, units_json)
 
     # Advance the alert cooldown only after SQLite commits the event and alerts.
     if pending_alerts:
@@ -647,7 +624,6 @@ def process_sensor_message(data):
             if sent_at <= oldest:
                 del last_alert_time[key]
         last_alert_time.update(pending_alerts)
-    notify_committed_high_alerts(data["event_id"])
 
     print(
         "Sensor data saved:",
@@ -659,6 +635,7 @@ def process_sensor_message(data):
         "| Run:",
         data["run_id"],
     )
+    return "stored"
 
 
 def process_ai4i_message(data):
@@ -938,13 +915,8 @@ def on_message(client, userdata, msg):
 def main():
     create_database()
 
-    if WEBHOOK_URL:
-        if not WEBHOOK_URL.startswith("https://"):
-            raise ValueError("MAINTENANCE_WEBHOOK_URL must use HTTPS.")
-        threading.Thread(target=notification_worker, daemon=True).start()
-        print("HIGH-severity webhook notifications enabled")
-    else:
-        print("Webhook notifications disabled (no URL configured)")
+    if alert_delivery.channels():
+        threading.Thread(target=alert_delivery.worker, args=(DB_PATH,), daemon=True).start()
 
     if READY:
         READY.unlink(missing_ok=True)

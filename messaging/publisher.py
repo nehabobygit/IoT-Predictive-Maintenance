@@ -3,6 +3,7 @@ import csv
 import json
 import time
 from pathlib import Path
+from messaging.http_ingest import configured_mirror
 
 from sensors.machine_simulator import INTERVAL_SECONDS, PROFILES, MachineSimulator
 
@@ -154,6 +155,7 @@ def generate_readings(run_id, asset_id=ASSET_ID, simulator=None):
 
 
 def main():
+    mirror = configured_mirror()
     ready = Path("/tmp/iot-publisher-ready") if os.getenv("DOCKER_ENV") == "1" else None
     if ready:
         ready.unlink(missing_ok=True)
@@ -196,6 +198,8 @@ def main():
                     while not result.is_published():
                         result.wait_for_publish(timeout=10)
                     break
+                if mirror:
+                    mirror.submit(data)
                 if ready:
                     ready.touch()
                 print("Published:", data["asset_id"], data["timestamp"], data["readings"])

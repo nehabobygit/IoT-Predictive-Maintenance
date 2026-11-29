@@ -30,6 +30,9 @@ services:
 
   dashboard:
     build: .
+    env_file:
+      - path: ${IOT_DASHBOARD_ENV:-./.env.dashboard}
+        required: false
     command: python -m dashboard.app
     environment:
       DOCKER_ENV: "1"
@@ -49,6 +52,9 @@ services:
 
   consumer:
     build: .
+    env_file:
+      - path: ${IOT_CONSUMER_ENV:-./.env.consumer}
+        required: false
     command: python -u -m messaging.consumer
     environment:
       DOCKER_ENV: "1"
@@ -72,6 +78,9 @@ services:
     restart: unless-stopped
   publisher:
     build: .
+    env_file:
+      - path: ${IOT_PUBLISHER_ENV:-./.env.publisher}
+        required: false
     command: python -u -m messaging.publisher
     environment:
       DOCKER_ENV: "1"

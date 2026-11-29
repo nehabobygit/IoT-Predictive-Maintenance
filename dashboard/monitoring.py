@@ -17,6 +17,10 @@ def model_evaluations():
                           ("skab", "skab_grouped_metrics.json")):
         with (ROOT / "results" / filename).open(encoding="utf-8") as stream:
             reports[key] = json.load(stream)
+    with (ROOT / "results" / "learned_anomaly_metrics.json").open(encoding="utf-8") as stream:
+        report = json.load(stream)
+    reports["learned"] = {"dataset": report["dataset"], "model_type": "Normal-only covariance model",
+                          **report["results"]["learned"]}
     return reports
 
 
@@ -28,13 +32,15 @@ def monitoring_snapshot(conn, asset=None):
     latest = conn.execute("""
         SELECT r.id, r.asset_id, r.timestamp, r.source, r.units_json,
                r.temperature, r.vibration, r.humidity, r.pressure, r.current,
-               f.score, f.threshold, f.horizon_seconds
+               f.score, f.threshold, f.horizon_seconds, p.projections_json
         FROM sensor_readings r
         LEFT JOIN maintenance_forecasts f ON f.reading_id = r.id
+        LEFT JOIN threshold_projections p ON p.reading_id = r.id
         WHERE r.id IN (
-            SELECT MAX(id) FROM sensor_readings
-            WHERE asset_id IS NOT NULL AND asset_id != '' """ + asset_filter + """
-            GROUP BY asset_id
+            SELECT (SELECT id FROM sensor_readings sr WHERE sr.asset_id=assets.asset_id
+                    ORDER BY timestamp DESC, id DESC LIMIT 1)
+            FROM (SELECT DISTINCT asset_id FROM sensor_readings
+                  WHERE asset_id IS NOT NULL AND asset_id != '' """ + asset_filter + """) assets
         )
         ORDER BY r.asset_id
     """, parameters).fetchall()
@@ -76,7 +82,8 @@ def monitoring_snapshot(conn, asset=None):
         machines.append({
             "asset_id": asset_id, "metadata": ASSETS.get(asset_id), "timestamp": timestamp, "source": source,
             "status": status, "readings": dict(zip(sensors, row[5:10])), "units": units,
-            "anomalies": events, "forecast": {
+            "anomalies": events, "threshold_projections": json.loads(row[13]) if fresh and row[13] else [],
+            "forecast": {
                 "score": score, "threshold": threshold, "horizon_seconds": seconds,
                 "warning": score >= threshold,
             } if fresh and score is not None else None,
