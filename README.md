@@ -15,7 +15,7 @@
 | 1 | Amy Jaison | 2460326 | 6 BTCS A | amy.jaison@btech.christuniversity.in |
 | 2 | Christa Fijo | 2460351 | 6 BTCS B | christa.fijo@btech.christuniversity.in |
 | 3 | Neha Tresa Boby | 2460411 | 6 BTCS C | neha.tresa@btech.christuniversity.in |
-| 4 | Rosepriya Franci George | 2460337 | 6 BTCS C | rosepriya.franci@btech.christuniversity.in |
+| 4 | Rosepriya Franci George | 2460437 | 6 BTCS C | rosepriya.franci@btech.christuniversity.in |
 | 5 | Nithin Krishna K | 2462521 | 6 BTCS IoT | nithin.krishna@btech.christuniversity.in |
 | 6 | Adwaith Anilkumar | 2462503 | 6 BTCS IoT | adwaith.anilkumar@btech.christuniversity.in |
 
